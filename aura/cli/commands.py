@@ -206,6 +206,42 @@ def cmd_export(session_id: str, *, console: Console | None = None) -> int:
     return 0
 
 
+def _format_finops_summary(finops: dict[str, Any]) -> str | None:
+    total_tokens = int(finops.get("total_tokens") or 0)
+    estimated_cost = float(finops.get("estimated_cost_usd") or 0.0)
+    latency = finops.get("latency") if isinstance(finops.get("latency"), dict) else {}
+    latency_count = int(latency.get("count") or 0)
+    if total_tokens <= 0 and estimated_cost <= 0.0 and latency_count <= 0:
+        return None
+    parts = [f"tokens={total_tokens}", f"cost=${estimated_cost:.4f}"]
+    if latency_count > 0:
+        mean_ms = latency.get("mean_ms")
+        p95_ms = latency.get("p95_ms")
+        if mean_ms is not None and p95_ms is not None:
+            parts.append(f"latency={mean_ms:.1f}ms avg / {p95_ms:.1f}ms p95 (n={latency_count})")
+        else:
+            parts.append(f"latency_count={latency_count}")
+    return ", ".join(parts)
+
+
+def _format_skillware_summary(skillware: dict[str, Any]) -> str | None:
+    dispatches = int(skillware.get("dispatches") or 0)
+    unguarded = int(skillware.get("unguarded_bypasses") or 0)
+    deprecated = int(skillware.get("deprecated_skills") or 0)
+    physical = int(skillware.get("physical_targets") or 0)
+    manifest_errs = int(skillware.get("manifest_validation_errors") or 0)
+    if dispatches <= 0 and unguarded <= 0 and physical <= 0 and deprecated <= 0 and manifest_errs <= 0:
+        return None
+    parts = [f"dispatches={dispatches}", f"unguarded_bypasses={unguarded}"]
+    if deprecated > 0:
+        parts.append(f"deprecated_skills={deprecated}")
+    if physical > 0:
+        parts.append(f"physical_targets={physical}")
+    if manifest_errs > 0:
+        parts.append(f"manifest_validation_errors={manifest_errs}")
+    return ", ".join(parts)
+
+
 def cmd_report_show(
     session_id: str,
     *,
@@ -247,7 +283,15 @@ def cmd_report_show(
     print("Scorecard:")
     scorecard = report.get("scorecard") or {}
     for section, values in scorecard.items():
-        if isinstance(values, dict):
+        if section == "finops" and isinstance(values, dict):
+            line = _format_finops_summary(values)
+            if line:
+                print(f"  finops: {line}")
+        elif section == "skillware" and isinstance(values, dict):
+            line = _format_skillware_summary(values)
+            if line:
+                print(f"  skillware: {line}")
+        elif isinstance(values, dict):
             details = ", ".join(f"{key}={value}" for key, value in values.items())
             print(f"  {section}: {details}")
         else:
