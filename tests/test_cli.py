@@ -269,3 +269,65 @@ def test_aura_console_script_entry_point():
 
     scripts = {ep.name: ep.value for ep in importlib.metadata.entry_points(group="console_scripts")}
     assert scripts.get("aura") == "aura.cli.main:main"
+
+
+def test_report_show_renders_finops_and_skillware_summaries(tmp_path: Path, monkeypatch, capsys) -> None:
+    from aura.cli.commands import cmd_report_show
+
+    monkeypatch.setenv("AURA_HOME", str(tmp_path))
+    sessions = tmp_path / "sessions"
+    sessions.mkdir(parents=True, exist_ok=True)
+    session_id = "sess-finops-sw"
+    summary_payload = {
+        "session_id": session_id,
+        "audit_report": {
+            "verdict": "pass",
+            "hash_chain_valid": True,
+            "scorecard": {
+                "policy": {"allows": 2, "denies": 0},
+                "finops": {
+                    "total_tokens": 1500,
+                    "estimated_cost_usd": 0.0125,
+                    "latency": {"count": 2, "mean_ms": 120.5, "p95_ms": 200.0},
+                },
+                "skillware": {
+                    "dispatches": 3,
+                    "unguarded_bypasses": 1,
+                    "deprecated_skills": 0,
+                    "physical_targets": 2,
+                    "manifest_validation_errors": 0,
+                },
+            },
+            "findings": [],
+            "recommendations": [],
+        },
+    }
+    (sessions / f"{session_id}.summary.json").write_text(json.dumps(summary_payload), encoding="utf-8")
+
+    rc = cmd_report_show(session_id)
+    assert rc == 0
+    out = capsys.readouterr().out
+    assert "finops: tokens=1500, cost=$0.0125, latency=120.5ms avg / 200.0ms p95 (n=2)" in out
+    assert "skillware: dispatches=3, unguarded_bypasses=1, physical_targets=2" in out
+
+    # Empty finops and skillware sections stay omitted from human output
+    empty_id = "sess-empty-finops-sw"
+    summary_payload["audit_report"]["scorecard"]["finops"] = {
+        "total_tokens": 0,
+        "estimated_cost_usd": 0.0,
+        "latency": {"count": 0},
+    }
+    summary_payload["audit_report"]["scorecard"]["skillware"] = {
+        "dispatches": 0,
+        "unguarded_bypasses": 0,
+        "deprecated_skills": 0,
+        "physical_targets": 0,
+        "manifest_validation_errors": 0,
+    }
+    (sessions / f"{empty_id}.summary.json").write_text(json.dumps(summary_payload), encoding="utf-8")
+
+    rc_empty = cmd_report_show(empty_id)
+    assert rc_empty == 0
+    out_empty = capsys.readouterr().out
+    assert "finops:" not in out_empty
+    assert "skillware:" not in out_empty
