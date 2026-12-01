@@ -42,3 +42,11 @@ A green audit does not guarantee that every dependency is free of vulnerabilitie
 Session exports may contain sensitive data from your agent runs. Store `.aura/sessions/` and export files with appropriate access controls. AURA does not encrypt logs by default in v0.1.
 
 **Credentials:** do not put live API keys, tokens, or card numbers on agent profiles. Use `capabilities[].secret.ref` (for example `env:AURA_CAP_…`) and a SecretBroker; egress injects the value after policy and redacts it from the spine. See [docs/capabilities.md](docs/capabilities.md).
+
+## Signed Audit Pack Key Management
+
+Exported session bundles (`{session_id}.pack.json`) can be signed with `hmac-sha256` or `ed25519` (see [docs/outputs.md](docs/outputs.md)):
+
+- **Key generation & custody:** Generate high-entropy `hmac-sha256` secrets (`python -c "import secrets; print(secrets.token_hex(32))"`) or `ed25519` keypairs (`cryptography` extra). Keep `AURA_SIGNING_KEY` and private PEMs out of source control, `.aura/sessions/`, and spine logs.
+- **Rotation & `key_id` lifecycle:** Each `.pack.json` embeds `key_id`. Retain historical verification secrets or public keys mapped by `key_id` so archived bundles remain verifiable after rotating `AURA_SIGNING_KEY`.
+- **Offline verification:** Run `aura verify pack <path> --key <key>` (or `--keyring <keyring.json>`) in air-gapped environments to detect missing artifacts, hash-chain breaks, or signature mismatches.
