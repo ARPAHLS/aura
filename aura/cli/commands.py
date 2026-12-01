@@ -392,6 +392,7 @@ def cmd_verify_pack(
     path: str,
     *,
     key: str | None = None,
+    keyring: str | None = None,
     console: Console | None = None,
 ) -> int:
     pack_path = Path(path)
@@ -405,7 +406,21 @@ def cmd_verify_pack(
 
     from aura.exporters.signed_pack import verify_audit_pack
 
-    result = verify_audit_pack(pack_path, key=key)
+    keyring_map = None
+    if keyring is not None:
+        kr_path = Path(keyring)
+        if not kr_path.is_file():
+            message = f"keyring not found: {kr_path}"
+            if console is None:
+                print(message, file=sys.stderr)
+            else:
+                console.print(message, style="bold #FF9AA2")
+            return 1
+        raw_kr = json.loads(kr_path.read_text(encoding="utf-8"))
+        if not isinstance(raw_kr, dict):
+            raise ValueError("Keyring JSON must be an object mapping key_id to key")
+        keyring_map = {str(k): str(v) for k, v in raw_kr.items()}
+    result = verify_audit_pack(pack_path, key=key, keyring=keyring_map)
     payload = json.dumps(result)
     if console is None:
         print(payload)

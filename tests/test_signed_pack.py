@@ -114,3 +114,26 @@ def test_cli_verify_pack(run_aura, aura_home):
     bad = run_aura("verify", "pack", run.exports["pack"], "--key", "bad-secret")
     assert bad.returncode == 1
     assert json.loads(bad.stdout)["valid"] is False
+
+
+def test_verify_audit_pack_keyring_lookup(tmp_path, run_aura, aura_home):
+    ag = agent("keyring-pack")
+    with ag.session(
+        export=True, signed_pack=True, signing_key="secret-v2", key_id="key-v2"
+    ) as run:
+        run.emit("turn.end", {"output": "rotated"})
+
+    kr = {"key-v1": "secret-v1", "key-v2": "secret-v2"}
+    ok = verify_audit_pack(run.exports["pack"], keyring=kr)
+    assert ok["valid"] is True
+    assert ok["key_id"] == "key-v2"
+
+    missing = verify_audit_pack(run.exports["pack"], keyring={"key-v1": "secret-v1"})
+    assert missing["valid"] is False
+    assert any("key-v2" in err for err in missing["errors"])
+
+    kr_file = tmp_path / "keyring.json"
+    kr_file.write_text(json.dumps(kr), encoding="utf-8")
+    cli_ok = run_aura("verify", "pack", run.exports["pack"], "--keyring", str(kr_file))
+    assert cli_ok.returncode == 0
+    assert json.loads(cli_ok.stdout)["valid"] is True

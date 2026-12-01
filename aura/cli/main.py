@@ -164,6 +164,11 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Signing key or SecretBroker ref (defaults to AURA_SIGNING_KEY)",
     )
+    pack_p.add_argument(
+        "--keyring",
+        default=None,
+        help="Path to JSON keyring file mapping key_id to secret or PEM",
+    )
 
     return parser
 
@@ -216,7 +221,7 @@ def dispatch(args: argparse.Namespace) -> int:
         if args.verify_command == "chain":
             return commands.cmd_verify_chain(args.path, skillware_log=args.skillware_log)
         if args.verify_command == "pack":
-            return commands.cmd_verify_pack(args.path, key=args.key)
+            return commands.cmd_verify_pack(args.path, key=args.key, keyring=args.keyring)
         print("usage: aura verify chain|pack <path>", file=sys.stderr)
         return 1
     if args.command is None:
