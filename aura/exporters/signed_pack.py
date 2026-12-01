@@ -191,6 +191,7 @@ def verify_audit_pack(
     pack_path: str | Path,
     *,
     key: str | bytes | None = None,
+    keyring: Mapping[str, str | bytes] | None = None,
     secret_broker: Any = None,
 ) -> dict[str, Any]:
     """Verify a ``.pack.json`` manifest, artifact SHA-256 digests, hash chain, and signature."""
@@ -253,7 +254,15 @@ def verify_audit_pack(
         errors.append("Missing pack signature")
     else:
         try:
-            key_bytes = resolve_signing_key(key, secret_broker=secret_broker)
+            selected_key: str | bytes | None = key
+            if keyring is not None:
+                pack_key_id = pack.get("key_id")
+                if not isinstance(pack_key_id, str) or not pack_key_id:
+                    raise SignedPackError("Audit pack is missing key_id for keyring lookup")
+                if pack_key_id not in keyring:
+                    raise SignedPackError(f"Signing key_id {pack_key_id!r} not found in keyring")
+                selected_key = keyring[pack_key_id]
+            key_bytes = resolve_signing_key(selected_key, secret_broker=secret_broker)
             if not _verify_signature(canonical_pack_body(pack), signature, key_bytes, algorithm):
                 errors.append("Signature verification failed")
         except SignedPackError as exc:
