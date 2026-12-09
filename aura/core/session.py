@@ -23,6 +23,7 @@ from aura.core.constraints import (
     ConstraintEngine,
     ConstraintViolation,
 )
+from aura.core.resources import attach_resource_state, release_session
 from aura.core.spine import AuditSpine
 from aura.identity.bind import IdentityOptions, bind_operator_identity
 from aura.identity.models import OperatorIdentity
@@ -145,6 +146,9 @@ class Session:
         capability_meta = attach_capability_state(self, secret_broker)
         if capability_meta.get("count"):
             spectrum_meta["capabilities"] = capability_meta
+        resource_state = attach_resource_state(self)
+        if resource_state is not None:
+            spectrum_meta["resources"] = resource_state.summary()
         from aura.core.schema_validation import parse_schema_refs, schema_enforcement_enabled
 
         schema_refs = parse_schema_refs(self.profile.variables)
@@ -243,6 +247,7 @@ class Session:
         if not self._open:
             raise SessionNotOpenError(self.session_id)
         if self.spine:
+            release_session(self, reason="session_close")
             self.emit("session.close", {"reason": reason, "goal_reached": self._goal_reached})
         self._closed = True
         self._open = False
@@ -319,6 +324,9 @@ class Session:
                 },
                 agent_ids=self.agent_ids_trailer(),
             )
+            if kind == "turn.end":
+                # The turn is over even if a rule rejected its event.
+                release_session(self, scope="turn", reason="turn_end")
             raise
 
         for result in self.state.get("_last_constraint_results") or []:
@@ -352,6 +360,8 @@ class Session:
                     agent_ids=self.agent_ids_trailer(),
                 )
         self._dispatch_observers(event.to_dict())
+        if kind == "turn.end":
+            release_session(self, scope="turn", reason="turn_end")
         return event.to_dict()
 
     def require_approval(

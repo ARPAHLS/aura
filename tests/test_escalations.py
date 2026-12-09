@@ -8,6 +8,8 @@ from aura import ApprovalRequired, agent
 from aura.core.escalations import parse_action, parse_escalation_rules
 from aura.core.spectrum_enforcement import effective_spectrum
 from aura.hosts import MockSkill, SkillwareHost
+from aura.membrane.egress import guarded_tool_call
+from tests.resource_helpers import lease_rule
 from tests.spectrum_helpers import spectrum_block
 
 
@@ -224,3 +226,30 @@ def test_audit_report_surfaces_escalation_fired(aura_home):
     codes = [finding["code"] for finding in report.findings]
     assert "ESCALATION_FIRED" in codes
     assert "SCHEDULE_SLO_MISS" in codes
+
+
+@pytest.mark.parametrize(
+    ("gaps_seconds", "fired"),
+    [
+        pytest.param([0, 0, 0, 0], 0, id="four-conflicts"),
+        pytest.param([0, 0, 0, 0, 0], 1, id="fifth-conflict-escalates"),
+        pytest.param([0, 0, 0, 0, 61], 0, id="fifth-outside-window"),
+    ],
+)
+def test_resource_conflict_escalates_at_threshold_in_window(aura_home, clock, gaps_seconds, fired):
+    rule = lease_rule(scope="turn", ttl_seconds=120)
+    blocked = agent(
+        "esc-lease-blocked", escalations=[{"on": "resource.conflict", "actions": ["log"]}]
+    )
+    with (
+        agent("esc-lease-holder").session(export=False, rules=[rule]) as holder,
+        blocked.session(export=False, rules=[rule]) as run,
+    ):
+        guarded_tool_call(holder._session, tool="edit_file", args={"path": "a.py"}, execute=dict)
+        for gap in gaps_seconds:
+            clock.advance(gap)
+            guarded_tool_call(run._session, tool="edit_file", args={"path": "a.py"}, execute=dict)
+
+    escalations = [e.payload for e in run._session.spine.stream() if e.kind == "escalation.fired"]
+    assert len(escalations) == fired
+    assert all(p["trigger_kind"] == "resource.conflict" for p in escalations)

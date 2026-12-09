@@ -9,7 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
-- *(none yet)*
+- **Resource leases at egress** — `resource_lease` rules lock a tool argument (for example a `file:` path) across agent sessions before secrets are injected. A conflicting call returns a `RESOURCE_LOCKED` hint instead of raising; `on_conflict: block_and_wait` orders sessions with Wait-Die so waits never deadlock. Leases are scoped to the call or the turn, expire by rolling `ttl_seconds` capped at `max_ttl_seconds`, and can be shared across processes with `resources.backend: file`. An absent or `null` `key_arg` runs the tool unlocked and records `resource.skipped` (finding `RESOURCE_LEASE_SKIPPED`); any other unusable value is denied with `INVALID_RESOURCE_KEY`. `file:` keys are absolute, case-folded paths (shown project-relative in events); credential-like `key_arg` values are locked by digest; `ttl_seconds` and `resources` settings must be finite. Rules may name a skill id, unknown rule keys and a tool covered by two rules are rejected, and a sequencer step denied a lease ends `denied` and fails the run. A sync tool or skill whose async `timeout=` fires keeps its lease until its thread returns; skills that offload sync work themselves use the new `async_to_thread_with_lease`. New spine events `resource.acquired`, `resource.conflict`, `resource.released`, `resource.lost`, `resource.skipped`, `resource.invalid_key` and `resource.backend_error` (finding `RESOURCE_BACKEND_ERROR`; the call gets a `RESOURCE_UNAVAILABLE` hint); `resource.conflict` is an escalation trigger ([GH #94](https://github.com/ARPAHLS/aura/issues/94)).
 
 ### Changed
 

@@ -59,6 +59,46 @@ Ingress → [ Body / host cavity ] → Egress → Audit sink
 
 Ingress and egress are **conceptual boundaries** implemented in `aura/membrane/`. Observers never block the host.
 
+## Resource leases
+
+When several agent sessions share one workspace, a `resource_lease` rule makes egress take a lock before the tool runs. The lock key comes from one tool argument.
+
+```yaml
+rules:
+  - type: resource_lease
+    tools: [edit_file, write_file]
+    key_arg: path                  # args["path"] becomes the key
+    prefix: "file:"                # file: keys are normalized against the project root
+    mode: exclusive                # exclusive | shared
+    scope: call                    # call: release after the tool runs | turn: hold until turn.end
+    ttl_seconds: 30                # rolling; refreshed each time the session reuses the lease
+    on_conflict: reject_with_hint  # reject_with_hint | block_and_wait
+```
+
+`tools` names tools, or skill ids for calls that go through a Skillware host; a rule naming the tool wins over one naming its skill. Each tool may appear in only one rule (a call takes one lease), and unknown rule keys are rejected, so a typo like `on_confilct` fails when the session opens instead of being ignored.
+
+A conflicting call returns a `RESOURCE_LOCKED` dict with `resource`, `held_by_agent`, `held_by_session`, `expires_in_seconds` and a `remedial_directive`. It does not raise, and the tool does not run. Inside a sequencer, a denied skill step ends with `status: denied`, is retried per the step's `retry` policy, and otherwise fails the run, so conformance does not count it as completed. With `block_and_wait`, sessions are ordered by Wait-Die: an older session waits up to `max_wait_seconds`, and a younger one gets the hint at once and has its other leases released, so waits can never form a cycle.
+
+The `key_arg` value must be one non-empty string or integer. If it is absent or `null` (an optional argument), the tool runs without a lease, the spine records `resource.skipped` and the verdict becomes `warn`. Any other value, such as a list, a dict or an empty string, returns an `INVALID_RESOURCE_KEY` hint and the tool does not run. A `file:` key names the file by its absolute path, Unicode-normalized and case-folded, so `SRC/A.py` and `src/a.py` share one lock, the same file shares one lock whichever project root a session uses, and the same relative path in two projects never collides. Events and hints show the path relative to the session's project (`file:src/a.py`). When `key_arg` is credential-like (`api_key`, `*_token`, `password` and so on), the lock is on a SHA-256 digest of the value, so the credential never reaches events, hints or lock files.
+
+Turn-scoped leases are released on `turn.end` (even when another rule rejects that event) or session close. A lease that a running call still uses, including one shared by parallel calls from the same session, is released when the last of those calls returns. That includes a sync tool whose async `timeout=` fired: its worker thread keeps the lease until the tool actually returns. A skill's own `aexecute` that hands sync work to a thread should use `async_to_thread_with_lease` (from `aura.membrane`) instead of `asyncio.to_thread`, so that thread keeps the lease too. `MockSkill` and the Skillware wrappers do; a thread started with plain `asyncio.to_thread` can outlive the lease.
+
+`close()` always completes. If the backend can't release a lease (for example a lock-file error), the spine records `resource.backend_error`, close retries it once more, and otherwise the lease expires by TTL. If an agent never emits `turn.end`, the lease lapses `ttl_seconds` after its last use, and never outlives `max_ttl_seconds`.
+
+Settings go under `resources` in `config.yaml` or `aura.project.yaml`. Keys you leave out keep these defaults, and every number (here and a rule's `ttl_seconds`) must be finite:
+
+```yaml
+resources:
+  backend: memory                  # memory: one process | file: lock files shared across processes
+  max_ttl_seconds: 300
+  max_wait_seconds: 10
+  poll_interval_seconds: 0.1
+  escalation_threshold: 5          # this many conflicts on one key in the window sets escalate: true
+  escalation_window_seconds: 60
+```
+
+The `file` backend keeps leases in `.aura/locks/` (project storage) or `$AURA_HOME/locks/`. Each key's holders are read and written under an OS lock on a `.lock` file (`flock` on POSIX, `msvcrt.locking` on Windows), which the OS drops when its holder exits, so a crash can't wedge a key. A lease whose holder process has exited on the same host is taken over without waiting for its TTL. An unreadable lease file is moved aside as `<name>.corrupt` and the key carries on without it. If the backend fails (for example a lock wait times out), the call returns a `RESOURCE_UNAVAILABLE` hint instead of raising. Async tool calls do this backend work off the event loop; the releases at turn end and session close run on the thread that emits `turn.end` or closes the session.
+
 ## Session close and export
 
 When a session closes with export enabled (the default), AURA writes three files under the configured sessions directory:

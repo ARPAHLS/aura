@@ -19,6 +19,7 @@ TRIGGER_KINDS: frozenset[str] = frozenset(
         "conformance.drift",
         "observer.alert",
         "constraint.violated",
+        "resource.conflict",
     }
 )
 
@@ -122,6 +123,8 @@ class EscalationEngine:
         kind = str(event.get("kind") or "")
         if kind not in TRIGGER_KINDS or kind.startswith("escalation."):
             return
+        if kind == "resource.conflict" and not (event.get("payload") or {}).get("escalate"):
+            return  # only the threshold conflict in the window escalates
         for rule in self._rules:
             if rule.on != kind:
                 continue

@@ -96,6 +96,7 @@ When observers emit trigger events, configured playbooks run on the **escalate**
 | `conformance.drift` | `goal_drift` preset |
 | `observer.alert` | `break` / `limit` presets |
 | `constraint.violated` | egress policy (`allow_tools`, `capability_scope`, …) |
+| `resource.conflict` | `resource_lease` refusal at egress; only the threshold conflict in the window escalates |
 
 ```yaml
 escalations:

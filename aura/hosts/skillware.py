@@ -24,7 +24,11 @@ from aura.hosts.skillware_adapter import (
     make_broker_credential_fn,
 )
 from aura.hosts.skillware_audit import create_dispatch_audit_hook, current_egress_span
-from aura.membrane.egress import guarded_tool_call, guarded_tool_call_async
+from aura.membrane.egress import (
+    async_to_thread_with_lease,
+    guarded_tool_call,
+    guarded_tool_call_async,
+)
 
 
 class _SkillContextExecutor:
@@ -102,9 +106,34 @@ class _SkillContextExecutor:
                 return await aexecute_fn(self.skill_id, params, **kwargs)
             except (TypeError, ValueError):
                 return await aexecute_fn(self.skill_id, params)
-        return await asyncio.to_thread(
+        return await async_to_thread_with_lease(
             self.execute, tool, args, headers=headers, audit_meta=audit_meta
         )
+
+
+def _sync_runner(
+    skill: SkillExecutor, tool: str, audit_meta: Mapping[str, Any] | None
+) -> Callable[..., Any]:
+    """The egress ``execute`` for ``skill.execute``, passing only the keywords it accepts."""
+
+    def run(live_args: dict[str, Any], headers: dict[str, Any] | None = None) -> Any:
+        effective_headers = headers or (
+            live_args.get("headers") if isinstance(live_args.get("headers"), dict) else None
+        )
+        try:
+            sig = inspect.signature(skill.execute)
+            kwargs: dict[str, Any] = {}
+            if "headers" in sig.parameters:
+                kwargs["headers"] = effective_headers
+            if "audit_meta" in sig.parameters and audit_meta is not None:
+                kwargs["audit_meta"] = audit_meta
+            if kwargs:
+                return skill.execute(tool, live_args, **kwargs)
+        except (TypeError, ValueError):
+            pass
+        return skill.execute(tool, live_args)
+
+    return run
 
 
 class SkillwareHost:
@@ -197,23 +226,7 @@ class SkillwareHost:
         skill = self._skills.get(skill_id)
         if skill is None:
             raise KeyError(f"Skill not registered: {skill_id}")
-
-        def run(live_args: dict[str, Any], headers: dict[str, Any] | None = None) -> Any:
-            effective_headers = headers or (
-                live_args.get("headers") if isinstance(live_args.get("headers"), dict) else None
-            )
-            try:
-                sig = inspect.signature(skill.execute)
-                kwargs: dict[str, Any] = {}
-                if "headers" in sig.parameters:
-                    kwargs["headers"] = effective_headers
-                if "audit_meta" in sig.parameters and audit_meta is not None:
-                    kwargs["audit_meta"] = audit_meta
-                if kwargs:
-                    return skill.execute(tool, live_args, **kwargs)
-            except (TypeError, ValueError):
-                pass
-            return skill.execute(tool, live_args)
+        run = _sync_runner(skill, tool, audit_meta)
 
         audit_tool = tool or skill_id
         manifest = getattr(skill, "manifest", None)
@@ -258,6 +271,7 @@ class SkillwareHost:
         skill = self._skills.get(skill_id)
         if skill is None:
             raise KeyError(f"Skill not registered: {skill_id}")
+        aexecute_fn = getattr(skill, "aexecute", None)
 
         async def run_async(
             live_args: dict[str, Any], headers: dict[str, Any] | None = None
@@ -265,38 +279,23 @@ class SkillwareHost:
             effective_headers = headers or (
                 live_args.get("headers") if isinstance(live_args.get("headers"), dict) else None
             )
-            aexecute_fn = getattr(skill, "aexecute", None)
-            if callable(aexecute_fn):
-                try:
-                    sig = inspect.signature(aexecute_fn)
-                    kwargs: dict[str, Any] = {}
-                    if "headers" in sig.parameters:
-                        kwargs["headers"] = effective_headers
-                    if "audit_meta" in sig.parameters and audit_meta is not None:
-                        kwargs["audit_meta"] = audit_meta
-                    if "timeout" in sig.parameters and timeout is not None:
-                        kwargs["timeout"] = timeout
-                    if kwargs:
-                        return await aexecute_fn(tool, live_args, **kwargs)
-                except (TypeError, ValueError):
-                    pass
-                return await aexecute_fn(tool, live_args)
+            try:
+                sig = inspect.signature(aexecute_fn)
+                kwargs: dict[str, Any] = {}
+                if "headers" in sig.parameters:
+                    kwargs["headers"] = effective_headers
+                if "audit_meta" in sig.parameters and audit_meta is not None:
+                    kwargs["audit_meta"] = audit_meta
+                if "timeout" in sig.parameters and timeout is not None:
+                    kwargs["timeout"] = timeout
+                if kwargs:
+                    return await aexecute_fn(tool, live_args, **kwargs)
+            except (TypeError, ValueError):
+                pass
+            return await aexecute_fn(tool, live_args)
 
-            def _sync_call() -> Any:
-                try:
-                    sig = inspect.signature(skill.execute)
-                    kwargs: dict[str, Any] = {}
-                    if "headers" in sig.parameters:
-                        kwargs["headers"] = effective_headers
-                    if "audit_meta" in sig.parameters and audit_meta is not None:
-                        kwargs["audit_meta"] = audit_meta
-                    if kwargs:
-                        return skill.execute(tool, live_args, **kwargs)
-                except (TypeError, ValueError):
-                    pass
-                return skill.execute(tool, live_args)
-
-            return await asyncio.to_thread(_sync_call)
+        # Egress runs a sync skill on a worker thread that keeps the lease until it returns.
+        run = run_async if callable(aexecute_fn) else _sync_runner(skill, tool, audit_meta)
 
         audit_tool = tool or skill_id
         manifest = getattr(skill, "manifest", None)
@@ -314,7 +313,7 @@ class SkillwareHost:
                     skill_id=skill_id,
                     args=args,
                     headers=headers,
-                    execute=run_async,
+                    execute=run,
                     step_id=step_id,
                     timeout=timeout,
                     audit_meta=audit_meta,
@@ -326,7 +325,7 @@ class SkillwareHost:
             skill_id=skill_id,
             args=args,
             headers=headers,
-            execute=run_async,
+            execute=run,
             step_id=step_id,
             timeout=timeout,
             audit_meta=audit_meta,

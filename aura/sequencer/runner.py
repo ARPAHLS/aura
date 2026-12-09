@@ -3,12 +3,21 @@
 from __future__ import annotations
 
 import time
+from collections.abc import Mapping
 from typing import Any, Protocol
 
 from aura.core.constraints import ApprovalRequired
+from aura.core.resources import Denial
 from aura.core.session import Session
 from aura.sequencer.spec import load_steps
 from aura.sequencer.step import SequencerStep
+
+
+class StepDenied(RuntimeError):
+    """Egress refused the step's tool call, for example on a resource lease conflict."""
+
+    def __init__(self, denial: Mapping[str, object]) -> None:
+        super().__init__(f"{denial.get('error')}: {denial.get('remedial_directive')}")
 
 
 class StepBackend(Protocol):
@@ -278,6 +287,8 @@ class SequencerRunner:
             )
             try:
                 result = self._execute_step(step)
+                if isinstance(result, Denial):
+                    raise StepDenied(result)
                 if middleware_stack is not None:
                     result = middleware_stack.run_outbound(result, session=self.session, step=step)
                 self.session.emit(
@@ -290,9 +301,10 @@ class SequencerRunner:
                 raise
             except Exception as exc:
                 last_error = exc
+                status = "denied" if isinstance(exc, StepDenied) else "error"
                 self.session.emit(
                     "sequencer.step.end",
-                    {"status": "error", "error": str(exc), "attempt": attempt + 1},
+                    {"status": status, "error": str(exc), "attempt": attempt + 1},
                     step_id=step.id,
                 )
                 if attempt + 1 >= max_attempts:

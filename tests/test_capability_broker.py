@@ -22,6 +22,7 @@ from aura.core.payload_redaction import REDACTED
 from aura.core.secrets import CallableSecretBroker, ChainSecretBroker
 from aura.hosts import MockSkill, SkillwareHost
 from aura.membrane.egress import guarded_tool_call
+from tests.resource_helpers import lease_rule
 from tests.spectrum_helpers import spectrum_block
 
 SECRET = "tok_live_shop_x_card_y_99"
@@ -128,7 +129,14 @@ def test_profile_roundtrip_has_ref_not_value(aura_home: Path):
     assert "tok_live" not in dumped
 
 
-def test_allow_matching_scope_injects_and_redacts(aura_home: Path):
+@pytest.mark.parametrize(
+    "rules",
+    [
+        pytest.param([], id="no-lease"),
+        pytest.param([lease_rule(tool="payment", key_arg="merchant", prefix="")], id="leased"),
+    ],
+)
+def test_allow_matching_scope_injects_and_redacts(aura_home: Path, rules: list[dict]):
     captured: dict = {}
 
     def pay(args):
@@ -136,7 +144,7 @@ def test_allow_matching_scope_injects_and_redacts(aura_home: Path):
         return {"ok": True, "echo": args.get("token")}
 
     ag = _agent("cap-allow")
-    with ag.session(export=False, secret_broker=_broker()) as run:
+    with ag.session(export=False, secret_broker=_broker(), rules=rules) as run:
         host = SkillwareHost(run._session)
         host.register(MockSkill("pay", {"payment": pay}))
         result = host.execute(
@@ -154,6 +162,8 @@ def test_allow_matching_scope_injects_and_redacts(aura_home: Path):
     text = _spine_text(run)
     assert SECRET not in text
     assert "capability.injected" in _kinds(run)
+    if rules:  # the lease is taken before the secret is injected
+        assert _kinds(run).index("resource.acquired") < _kinds(run).index("capability.injected")
     assert REDACTED in text or "shop-x-milk" in text
     for event in run._session.spine.stream():
         blob = json.dumps(event.payload)

@@ -10,6 +10,34 @@ from aura.core.finops import summarize_session_finops
 from aura.core.spine import AuditSpine, verify_hash_chain
 
 
+@dataclass(frozen=True)
+class _EventFinding:
+    """A finding raised once per matching spine event."""
+
+    severity: str
+    code: str
+    message: str  # str.format template over ``fields``
+    fields: tuple[str, ...]
+    recommendation: str | None = None
+
+
+_EVENT_FINDINGS: dict[str, _EventFinding] = {
+    "resource.skipped": _EventFinding(
+        severity="warn",
+        code="RESOURCE_LEASE_SKIPPED",
+        message="{tool} ran without a resource lease: no {key_arg} argument",
+        fields=("tool", "key_arg"),
+        recommendation="Check that each resource_lease key_arg matches the tool's argument name.",
+    ),
+    "resource.backend_error": _EventFinding(
+        severity="medium",
+        code="RESOURCE_BACKEND_ERROR",
+        message="Lock backend failed to {operation} {resource}: {error}",
+        fields=("resource", "operation", "error"),
+    ),
+}
+
+
 @dataclass
 class AuditReport:
     verdict: str  # pass | fail | warn
@@ -325,6 +353,20 @@ class AuditReportBuilder:
                     directive = payload.get("remedial_directive")
                     if directive and directive not in recommendations:
                         recommendations.append(directive)
+            spec = _EVENT_FINDINGS.get(event.kind)
+            if spec is not None:
+                values = {name: (event.payload or {}).get(name) for name in spec.fields}
+                findings.append(
+                    {
+                        "severity": spec.severity,
+                        "code": spec.code,
+                        "message": spec.message.format(**values),
+                        **values,
+                        "event_id": event.event_id,
+                    }
+                )
+                if spec.recommendation:
+                    recommendations.append(spec.recommendation)
 
         open_evt = next((e for e in events if e.kind == "session.open"), None)
         spectrum = (open_evt.payload or {}).get("spectrum") if open_evt else None

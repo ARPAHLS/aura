@@ -5,19 +5,27 @@ from __future__ import annotations
 import asyncio
 from contextlib import contextmanager
 from contextvars import ContextVar
+import functools
 import inspect
 import time
-from typing import Any, Callable, Iterator, Mapping
+from typing import Any, Callable, Iterator, Mapping, ParamSpec, TypeVar
 import uuid
 
-from aura.core.constraints import ApprovalRequired, ConstraintViolation
+from aura.core.capabilities import matching_capability, prepare_live_args
+from aura.core.constraints import ApprovalRequired, ConstraintResult, ConstraintViolation
 from aura.core.finops import estimate_cost_usd
+from aura.core.resources import CallLease, Denial, NoLease, begin_egress_lease
 from aura.core.secrets import SecretNotFoundError
+
+_T = TypeVar("_T")
+_P = ParamSpec("_P")
 
 _active_egress: ContextVar[dict[str, Any] | None] = ContextVar(
     "aura_active_egress_span",
     default=None,
 )
+# The resource lease of the guarded call whose tool is running.
+_call_lease: ContextVar[CallLease] = ContextVar("aura_call_lease", default=NoLease())
 
 
 @contextmanager
@@ -26,6 +34,7 @@ def active_egress_context(
     span_id: str,
     skill_id: str | None = None,
     tool: str | None = None,
+    lease: CallLease | None = None,
 ) -> Iterator[dict[str, Any]]:
     """Mark the current sync/async execution frame as guarded by AURA membrane egress."""
     frame: dict[str, Any] = {
@@ -35,10 +44,26 @@ def active_egress_context(
         "dispatches": [],
     }
     token = _active_egress.set(frame)
+    # Without a lease, keep the enclosing call's.
+    lease_token = _call_lease.set(_call_lease.get() if lease is None else lease)
     try:
         yield frame
     finally:
+        _call_lease.reset(lease_token)
         _active_egress.reset(token)
+
+
+async def async_to_thread_with_lease(
+    fn: Callable[_P, _T], /, *args: _P.args, **kwargs: _P.kwargs
+) -> _T | None:
+    """``asyncio.to_thread`` for a tool's sync work; the thread keeps the call's lease.
+
+    A timeout can't stop the thread, so the lease stays held until ``fn`` returns. If the call
+    already gave up before the thread started, ``fn`` is not run and the result is None.
+    Outside a guarded call this is plain ``asyncio.to_thread``.
+    """
+    lease = _call_lease.get()
+    return await asyncio.to_thread(lease.run_in_worker, functools.partial(fn, *args, **kwargs))
 
 
 def current_egress_span() -> dict[str, Any] | None:
@@ -150,7 +175,7 @@ def _invoke_execute(execute: Callable[..., Any], live_args: dict[str, Any]) -> A
     return execute()
 
 
-def _egress_preflight(
+def _egress_policy(
     session: Any,
     *,
     tool: str,
@@ -160,7 +185,8 @@ def _egress_preflight(
     step_id: str | None,
     audit_meta: Mapping[str, Any] | None,
     is_async: bool = False,
-) -> tuple[dict[str, Any], str, dict[str, Any], dict[str, Any]]:
+) -> tuple[dict[str, Any], str, dict[str, Any], list[ConstraintResult]]:
+    """Emit tool.intent and tool.call. Returns the tool.call constraint results for inject."""
     meta = dict(audit_meta) if audit_meta else {}
     span_id = str(meta.get("span_id") or uuid.uuid4().hex[:16])
 
@@ -182,10 +208,22 @@ def _egress_preflight(
         session.emit("tool.call", payload_base, step_id=step_id, span_id=span_id)
     except (ApprovalRequired, ConstraintViolation):
         raise
+    # Captured now: later emits (resource.*) overwrite _last_constraint_results.
+    constraint_results = list(session.state.get("_last_constraint_results") or [])
+    return payload_base, span_id, meta, constraint_results
 
-    from aura.core.capabilities import matching_capability, prepare_live_args
 
-    constraint_results = session.state.get("_last_constraint_results") or []
+def _egress_inject(
+    session: Any,
+    payload_base: dict[str, Any],
+    *,
+    constraint_results: list[ConstraintResult],
+    span_id: str,
+    step_id: str | None,
+) -> dict[str, Any]:
+    """Build live execute args, resolving capability secrets."""
+    tool = payload_base["tool"]
+    skill_id = payload_base.get("skill_id")
     try:
         live_args = prepare_live_args(session, payload_base, constraint_results=constraint_results)
     except SecretNotFoundError as exc:
@@ -226,7 +264,28 @@ def _egress_preflight(
                 span_id=span_id,
             )
 
-    return payload_base, span_id, meta, live_args
+    return live_args
+
+
+def _lease_acquire(lease: CallLease) -> Denial | None:
+    """Take the lease, sleeping between retries. Returns the denial if the call is refused."""
+    while lease.step() == "wait":
+        time.sleep(lease.poll_interval_seconds)
+    return lease.denial
+
+
+async def _lease_acquire_async(lease: CallLease) -> Denial | None:
+    """Async ``_lease_acquire``: waits with ``asyncio.sleep`` so the event loop keeps running."""
+    while await _off_loop(lease, lease.step) == "wait":
+        await asyncio.sleep(lease.poll_interval_seconds)
+    return lease.denial
+
+
+async def _off_loop(lease: CallLease, fn: Callable[[], _T]) -> _T:
+    """Run a lease operation, on a worker thread when it can wait on a lock file."""
+    if lease.may_block:
+        return await asyncio.to_thread(fn)
+    return fn()
 
 
 def _egress_emit_error(
@@ -315,12 +374,13 @@ def guarded_tool_call(
     skill_version: str | None = None,
 ) -> Any:
     """
-    Membrane egress: intent -> policy (emit tool.call) -> inject secrets -> execute -> result.
+    Membrane egress: intent -> policy (tool.call) -> lease -> inject secrets -> execute -> result.
 
-    Live credentials are added only after constraints pass, and only into the in-memory
-    execute args. Spine events are redacted by ``session.emit``.
+    Live credentials are added only after constraints pass, and only to the args passed to
+    ``execute``; spine events are redacted by ``session.emit``. A resource lease conflict
+    returns a ``RESOURCE_LOCKED`` dict instead of raising.
     """
-    payload_base, span_id, meta, live_args = _egress_preflight(
+    payload_base, span_id, meta, constraint_results = _egress_policy(
         session,
         tool=tool,
         skill_id=skill_id,
@@ -330,40 +390,59 @@ def guarded_tool_call(
         audit_meta=audit_meta,
         is_async=False,
     )
+    lease = begin_egress_lease(session, payload_base, span_id=span_id, step_id=step_id)
+    try:
+        denial = _lease_acquire(lease)
+        if denial is not None:
+            return denial
+        live_args = _egress_inject(
+            session,
+            payload_base,
+            constraint_results=constraint_results,
+            span_id=span_id,
+            step_id=step_id,
+        )
+        lost = lease.recheck()
+        if lost is not None:
+            return lost
 
-    t0 = time.perf_counter()
-    with active_egress_context(span_id=span_id, skill_id=skill_id, tool=tool) as egress_frame:
-        try:
-            result = _invoke_execute(execute, live_args)
-        except Exception as exc:
-            _egress_emit_error(
-                session,
-                payload_base=payload_base,
-                step_id=step_id,
-                span_id=span_id,
-                skill_id=skill_id,
-                skill_version=skill_version,
-                duration_ms=(time.perf_counter() - t0) * 1000.0,
-                meta=meta,
-                egress_frame=egress_frame,
-                error_message=str(exc),
-                error_type=type(exc).__name__,
-            )
-            raise
+        t0 = time.perf_counter()
+        with active_egress_context(
+            span_id=span_id, skill_id=skill_id, tool=tool, lease=lease
+        ) as egress_frame:
+            try:
+                result = _invoke_execute(execute, live_args)
+            except Exception as exc:
+                _egress_emit_error(
+                    session,
+                    payload_base=payload_base,
+                    step_id=step_id,
+                    span_id=span_id,
+                    skill_id=skill_id,
+                    skill_version=skill_version,
+                    duration_ms=(time.perf_counter() - t0) * 1000.0,
+                    meta=meta,
+                    egress_frame=egress_frame,
+                    error_message=str(exc),
+                    error_type=type(exc).__name__,
+                )
+                raise
 
-    _egress_emit_result(
-        session,
-        payload_base=payload_base,
-        step_id=step_id,
-        span_id=span_id,
-        skill_id=skill_id,
-        skill_version=skill_version,
-        duration_ms=(time.perf_counter() - t0) * 1000.0,
-        meta=meta,
-        egress_frame=egress_frame,
-        result=result,
-    )
-    return result
+        _egress_emit_result(
+            session,
+            payload_base=payload_base,
+            step_id=step_id,
+            span_id=span_id,
+            skill_id=skill_id,
+            skill_version=skill_version,
+            duration_ms=(time.perf_counter() - t0) * 1000.0,
+            meta=meta,
+            egress_frame=egress_frame,
+            result=result,
+        )
+        return result
+    finally:
+        lease.finish()
 
 
 async def _invoke_execute_async(execute: Callable[..., Any], live_args: dict[str, Any]) -> Any:
@@ -371,7 +450,7 @@ async def _invoke_execute_async(execute: Callable[..., Any], live_args: dict[str
     if inspect.iscoroutinefunction(execute):
         res = _invoke_execute(execute, live_args)
         return await res
-    res = await asyncio.to_thread(_invoke_execute, execute, live_args)
+    res = await async_to_thread_with_lease(_invoke_execute, execute, live_args)
     if inspect.isawaitable(res):
         return await res
     return res
@@ -391,12 +470,12 @@ async def guarded_tool_call_async(
     skill_version: str | None = None,
 ) -> Any:
     """
-    Async membrane egress: intent -> policy -> inject secrets -> aexecute -> result.
+    Async membrane egress: intent -> policy -> lease -> inject secrets -> aexecute -> result.
 
     Supports both native ``async def`` executors and sync callables (offloaded via
     ``asyncio.to_thread``) with optional per-call ``timeout``.
     """
-    payload_base, span_id, meta, live_args = _egress_preflight(
+    payload_base, span_id, meta, constraint_results = _egress_policy(
         session,
         tool=tool,
         skill_id=skill_id,
@@ -406,57 +485,76 @@ async def guarded_tool_call_async(
         audit_meta=audit_meta,
         is_async=True,
     )
+    lease = begin_egress_lease(session, payload_base, span_id=span_id, step_id=step_id)
+    try:
+        denial = await _lease_acquire_async(lease)
+        if denial is not None:
+            return denial
+        live_args = _egress_inject(
+            session,
+            payload_base,
+            constraint_results=constraint_results,
+            span_id=span_id,
+            step_id=step_id,
+        )
+        lost = await _off_loop(lease, lease.recheck)
+        if lost is not None:
+            return lost
 
-    t0 = time.perf_counter()
-    with active_egress_context(span_id=span_id, skill_id=skill_id, tool=tool) as egress_frame:
-        try:
-            coro = _invoke_execute_async(execute, live_args)
-            if timeout is not None and timeout > 0:
-                result = await asyncio.wait_for(coro, timeout=timeout)
-            else:
-                result = await coro
-        except asyncio.TimeoutError as exc:
-            _egress_emit_error(
-                session,
-                payload_base=payload_base,
-                step_id=step_id,
-                span_id=span_id,
-                skill_id=skill_id,
-                skill_version=skill_version,
-                duration_ms=(time.perf_counter() - t0) * 1000.0,
-                meta=meta,
-                egress_frame=egress_frame,
-                error_message=f"Tool execution timed out after {timeout}s",
-                error_type="TimeoutError",
-                timeout_seconds=timeout,
-            )
-            raise exc
-        except Exception as exc:
-            _egress_emit_error(
-                session,
-                payload_base=payload_base,
-                step_id=step_id,
-                span_id=span_id,
-                skill_id=skill_id,
-                skill_version=skill_version,
-                duration_ms=(time.perf_counter() - t0) * 1000.0,
-                meta=meta,
-                egress_frame=egress_frame,
-                error_message=str(exc),
-                error_type=type(exc).__name__,
-            )
-            raise
+        t0 = time.perf_counter()
+        with active_egress_context(
+            span_id=span_id, skill_id=skill_id, tool=tool, lease=lease
+        ) as egress_frame:
+            try:
+                coro = _invoke_execute_async(execute, live_args)
+                if timeout is not None and timeout > 0:
+                    result = await asyncio.wait_for(coro, timeout=timeout)
+                else:
+                    result = await coro
+            except asyncio.TimeoutError as exc:
+                _egress_emit_error(
+                    session,
+                    payload_base=payload_base,
+                    step_id=step_id,
+                    span_id=span_id,
+                    skill_id=skill_id,
+                    skill_version=skill_version,
+                    duration_ms=(time.perf_counter() - t0) * 1000.0,
+                    meta=meta,
+                    egress_frame=egress_frame,
+                    error_message=f"Tool execution timed out after {timeout}s",
+                    error_type="TimeoutError",
+                    timeout_seconds=timeout,
+                )
+                raise exc
+            except Exception as exc:
+                _egress_emit_error(
+                    session,
+                    payload_base=payload_base,
+                    step_id=step_id,
+                    span_id=span_id,
+                    skill_id=skill_id,
+                    skill_version=skill_version,
+                    duration_ms=(time.perf_counter() - t0) * 1000.0,
+                    meta=meta,
+                    egress_frame=egress_frame,
+                    error_message=str(exc),
+                    error_type=type(exc).__name__,
+                )
+                raise
 
-    _egress_emit_result(
-        session,
-        payload_base=payload_base,
-        step_id=step_id,
-        span_id=span_id,
-        skill_id=skill_id,
-        skill_version=skill_version,
-        duration_ms=(time.perf_counter() - t0) * 1000.0,
-        meta=meta,
-        egress_frame=egress_frame,
-        result=result,
-    )
-    return result
+        _egress_emit_result(
+            session,
+            payload_base=payload_base,
+            step_id=step_id,
+            span_id=span_id,
+            skill_id=skill_id,
+            skill_version=skill_version,
+            duration_ms=(time.perf_counter() - t0) * 1000.0,
+            meta=meta,
+            egress_frame=egress_frame,
+            result=result,
+        )
+        return result
+    finally:
+        await _off_loop(lease, lease.finish)
