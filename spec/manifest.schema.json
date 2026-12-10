@@ -76,7 +76,7 @@
       "properties": {
         "on": {
           "type": "string",
-          "description": "Trigger event kind: slo.missed, conformance.drift, observer.alert, constraint.violated"
+          "description": "Trigger event kind: slo.missed, conformance.drift, observer.alert, constraint.violated, resource.conflict"
         },
         "actions": {
           "type": "array",

@@ -5,11 +5,15 @@ from __future__ import annotations
 import os
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 import pytest
 
 from aura import configure
+from aura.core import resources
+from aura.core.resources import MemoryBackend
+from tests.resource_helpers import FakeClock
 
 
 @pytest.fixture(scope="module")
@@ -29,6 +33,21 @@ def aura_home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     monkeypatch.setenv("AURA_HOME", str(home))
     configure()
     return home
+
+
+@pytest.fixture(autouse=True)
+def memory_backend(monkeypatch: pytest.MonkeyPatch) -> MemoryBackend:
+    """A fresh in-process lease backend per test, so leases never carry over between tests."""
+    backend = MemoryBackend()
+    monkeypatch.setattr(resources, "_MEMORY_BACKEND", backend)
+    return backend
+
+
+@pytest.fixture
+def clock(monkeypatch: pytest.MonkeyPatch) -> FakeClock:
+    fake = FakeClock()
+    monkeypatch.setattr(time, "time", fake)
+    return fake
 
 
 @pytest.fixture

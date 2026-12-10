@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
-import asyncio
 import inspect
 from typing import Any, Callable
 import warnings
+
+from aura.membrane.egress import async_to_thread_with_lease
 
 
 class SkillwareRegistrySkill:
@@ -99,7 +100,7 @@ class SkillwareRegistrySkill:
                     return await aexecute_fn(tool, params)
             except (TypeError, ValueError):
                 return await aexecute_fn(params)
-        return await asyncio.to_thread(self.execute, tool, args, headers=headers)
+        return await async_to_thread_with_lease(self.execute, tool, args, headers=headers)
 
 
 def make_broker_credential_fn(session: Any) -> Callable[[str], str | None] | None:

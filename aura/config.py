@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import math
 import os
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal, TypeVar
 
 try:
     import yaml
@@ -23,6 +25,91 @@ DEFAULTS: dict[str, Any] = {
 }
 
 
+_C = TypeVar("_C", bound=str)
+Bound = Literal["> 0", ">= 0"]
+
+
+def require_choice(where: str, value: object, choices: tuple[_C, ...]) -> _C:
+    """``value`` when it is one of ``choices``, else a ValueError naming ``where``."""
+    for choice in choices:
+        if value == choice:
+            return choice
+    raise ValueError(f"{where} must be one of {', '.join(choices)}, got {value!r}")
+
+
+def require_number(where: str, value: object, *, bound: Bound | None = None) -> float:
+    """``value`` as a float when it is a finite number within ``bound``."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
+        raise ValueError(f"{where} must be a finite number, got {value!r}")
+    if (bound == "> 0" and value <= 0) or (bound == ">= 0" and value < 0):
+        raise ValueError(f"{where} must be {bound}, got {value!r}")
+    return float(value)
+
+
+def require_int(where: str, value: object, *, minimum: int | None = None) -> int:
+    """``value`` when it is an integer (not a bool) of at least ``minimum``."""
+    if (
+        isinstance(value, bool)
+        or not isinstance(value, int)
+        or (minimum is not None and value < minimum)
+    ):
+        floor = "" if minimum is None else f" >= {minimum}"
+        raise ValueError(f"{where} must be an integer{floor}, got {value!r}")
+    return value
+
+
+def require_str(where: str, value: object) -> str:
+    if not isinstance(value, str):
+        raise ValueError(f"{where} must be a string, got {value!r}")
+    return value
+
+
+ResourceBackend = Literal["memory", "file"]
+RESOURCE_BACKENDS: tuple[ResourceBackend, ...] = ("memory", "file")
+
+
+@dataclass(frozen=True)
+class ResourceSettings:
+    """The ``resources`` config block. Keys left unset keep these defaults."""
+
+    backend: ResourceBackend = "memory"
+    max_ttl_seconds: float = 300.0
+    max_wait_seconds: float = 10.0
+    poll_interval_seconds: float = 0.1
+    escalation_threshold: int = 5
+    escalation_window_seconds: float = 60.0
+
+    @classmethod
+    def from_mapping(cls, raw: Mapping[str, object]) -> ResourceSettings:
+        base = cls()
+        return cls(
+            backend=require_choice(
+                "resources.backend", raw.get("backend", base.backend), RESOURCE_BACKENDS
+            ),
+            max_ttl_seconds=_setting_seconds(raw, "max_ttl_seconds", base.max_ttl_seconds),
+            max_wait_seconds=_setting_seconds(
+                raw, "max_wait_seconds", base.max_wait_seconds, bound=">= 0"
+            ),
+            poll_interval_seconds=_setting_seconds(
+                raw, "poll_interval_seconds", base.poll_interval_seconds
+            ),
+            escalation_threshold=require_int(
+                "resources.escalation_threshold",
+                raw.get("escalation_threshold", base.escalation_threshold),
+                minimum=1,
+            ),
+            escalation_window_seconds=_setting_seconds(
+                raw, "escalation_window_seconds", base.escalation_window_seconds
+            ),
+        )
+
+
+def _setting_seconds(
+    raw: Mapping[str, object], key: str, default: float, *, bound: Bound = "> 0"
+) -> float:
+    return require_number(f"resources.{key}", raw.get(key, default), bound=bound)
+
+
 def user_home() -> Path:
     return Path(os.environ.get("AURA_HOME", Path.home() / ".aura"))
 
@@ -38,6 +125,14 @@ class AuraConfig:
     def __post_init__(self) -> None:
         if not self.values:
             self.values = self.load()
+
+    def resource_settings(self) -> ResourceSettings:
+        raw = self.values.get("resources")
+        if raw is None:
+            return ResourceSettings()
+        if not isinstance(raw, Mapping):
+            raise ValueError(f"resources must be a mapping, got {raw!r}")
+        return ResourceSettings.from_mapping(raw)
 
     @property
     def project_aura_dir(self) -> Path | None:
@@ -57,30 +152,28 @@ class AuraConfig:
                 merged.update(_read_yaml(project_file))
         return merged
 
-    def registry_dir(self) -> Path:
-        if self.values.get("storage") == "project" and self.project_aura_dir:
-            path = self.project_aura_dir / "agents"
-        else:
-            path = self.home / "agents"
-        path.mkdir(parents=True, exist_ok=True)
-        return path
-
-    def sessions_dir(self) -> Path:
-        if self.values.get("storage") == "project" and self.project_aura_dir:
-            path = self.project_aura_dir / "sessions"
-        else:
-            path = self.home / "sessions"
-        path.mkdir(parents=True, exist_ok=True)
-        return path
-
-    def state_file(self) -> Path:
+    def _storage_dir(self, name: str = "") -> Path:
+        """``name`` under the storage root (project ``.aura`` or home), created if missing."""
         base = (
             self.project_aura_dir
             if self.values.get("storage") == "project" and self.project_aura_dir
             else self.home
         )
-        base.mkdir(parents=True, exist_ok=True)
-        return base / "registry_state.json"
+        path = base / name
+        path.mkdir(parents=True, exist_ok=True)
+        return path
+
+    def registry_dir(self) -> Path:
+        return self._storage_dir("agents")
+
+    def sessions_dir(self) -> Path:
+        return self._storage_dir("sessions")
+
+    def locks_dir(self) -> Path:
+        return self._storage_dir("locks")
+
+    def state_file(self) -> Path:
+        return self._storage_dir() / "registry_state.json"
 
 
 _config: AuraConfig | None = None

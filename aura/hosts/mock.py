@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
-import asyncio
 import inspect
 from typing import Any, Callable
+
+from aura.membrane.egress import async_to_thread_with_lease
 
 
 class MockSkill:
@@ -60,7 +61,7 @@ class MockSkill:
             except (TypeError, ValueError):
                 pass
             return await handler(args or {})
-        result = await asyncio.to_thread(self.execute, tool, args, headers=headers)
+        result = await async_to_thread_with_lease(self.execute, tool, args, headers=headers)
         if inspect.isawaitable(result):
             return await result
         return result

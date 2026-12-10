@@ -16,7 +16,7 @@
     "timestamp": { "type": "string", "format": "date-time" },
     "kind": {
       "type": "string",
-      "description": "Event type, e.g. session.open, session.close, identity.bound, membrane.ingress, tool.call, constraint.approved, capability.injected, constraint.violated"
+      "description": "Event type, e.g. session.open, session.close, identity.bound, membrane.ingress, tool.call, constraint.approved, capability.injected, constraint.violated, resource.acquired, resource.conflict, resource.released, resource.lost, resource.skipped, resource.invalid_key, resource.backend_error"
     },
     "constitution_hash": { "type": "string" },
     "payload": {
