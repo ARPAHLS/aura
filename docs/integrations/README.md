@@ -14,7 +14,7 @@ Attach AURA to your stack — models, tool runtimes, frameworks, sandboxes.
 | **OpenAI (ChatGPT)** | [`integrations/openai/`](../../integrations/openai/) | Body loop + Skillware egress; `[openai]` extra |
 | **Anthropic (Claude)** | [`integrations/anthropic/`](../../integrations/anthropic/) | Body loop + Skillware egress; `[anthropic]` extra |
 | **Google Gemini** | [`integrations/google/`](../../integrations/google/) | Body loop + Skillware egress; `[google]` extra |
-| **LangGraph** | [`integrations/langgraph/`](../../integrations/langgraph/) | Planned framework wrapper |
+| **LangGraph** | [`integrations/langgraph/`](../../integrations/langgraph/) | Two graph nodes, one allowed lookup and one blocked redirect |
 
 Copy [`.env.example`](../../.env.example) to `.env` for local Ollama or cloud API keys. Do not commit `.env`.
 
