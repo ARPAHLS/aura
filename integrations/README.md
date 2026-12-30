@@ -11,7 +11,7 @@ Pick your stack, then run the matching AURA loop.
 | OpenAI (ChatGPT) | [openai/](openai/) | `python integrations/openai/skillware_body_loop.py` |
 | Anthropic (Claude) | [anthropic/](anthropic/) | `python integrations/anthropic/skillware_body_loop.py` |
 | Google Gemini | [google/](google/) | `python integrations/google/skillware_body_loop.py` |
-| LangGraph | [langgraph/](langgraph/) | Planned framework wrapper |
+| LangGraph | [langgraph/](langgraph/) | `python integrations/langgraph/guarded_node.py` |
 
 `examples/` stays focused on core AURA patterns: minimal loop, guarded tools,
 task mode, observer presets, and sequencer demos. `integrations/` is for
