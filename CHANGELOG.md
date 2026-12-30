@@ -9,9 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
-- A runnable LangGraph parcel example checks the dispatch count and the audit verdict when a tool is denied.
-
-- *(none yet)*
+- **LangGraph parcel example ([#57](https://github.com/ARPAHLS/aura/issues/57))** — two nodes share an AURA session. `SkillwareHost` allows a lookup and blocks a redirect before dispatch.
 
 ### Changed
 

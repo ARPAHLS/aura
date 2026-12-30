@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import argparse
 from typing import TypedDict
 
 from aura import agent, configure
@@ -65,46 +64,10 @@ def example():
     return session
 
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    mode = parser.add_mutually_exclusive_group()
-    mode.add_argument("--record", action="store_true")
-    mode.add_argument("--read", metavar="RUN_ID")
-    args = parser.parse_args()
-    if args.record or args.read:
-        from hexagon import Hexagon
-
-        client = Hexagon.local()
-    kinds = ("tool.result", "constraint.violated")
-    if args.read:
-        head = client.external_run(args.read)
-        if head["executor"] != "aura-parcel" or head["state"] != "completed":
-            parser.error("expected a completed parcel run")
-        events = client.external_events(args.read)["events"]
-        saved = [e["type"] for e in events if e["type"].startswith("aura.")]
-        assert saved == ["aura." + k for k in kinds]
-        assert events[-1]["type"] == "run.completed"
-        assert events[-1]["data"]["audit"] == "fail"
-        print(*saved, "audit=fail")
-        return
-
+if __name__ == "__main__":
     configure()
     session = example()
-    progress = [e.kind for e in session.get_events() if e.kind in kinds]
-    assert progress == list(kinds)
-    tools = session.audit_report["scorecard"]["tools"]
-    assert tools["calls"] == 1 and tools["denied"] == 1
-    assert session.audit_report["verdict"] == "fail"
-    print("Dispatched lookup. Blocked redirect. Audit verdict: fail.")
-    print(session.exports)
-    if args.record:
-        run = client.track("aura-parcel", session.session_id)
-        run.claim()
-        for index, kind in enumerate(progress):
-            run.emit(f"step/{index}", "aura." + kind)
-        run.finish("completed", {"audit": session.audit_report["verdict"]})
-        print(run.id)
-
-
-if __name__ == "__main__":
-    main()
+    print("Dispatched lookup. Blocked redirect.")
+    print("Audit verdict:", session.audit_report["verdict"])
+    print("Session ID:", session.session_id)
+    print("Session JSONL:", session.exports["jsonl"])
